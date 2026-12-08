@@ -1,53 +1,76 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LiveConnectParameters } from '@google/genai';
 import { VoiceState } from './voice-state.svelte';
 
-const connect = vi.hoisted(() => vi.fn());
-vi.mock('@google/genai', () => ({
-	GoogleGenAI: class {
-		live = { connect };
+class FakeWebSocket {
+	static instances: FakeWebSocket[] = [];
+	static CONNECTING = 0;
+	static OPEN = 1;
+	static CLOSING = 2;
+	static CLOSED = 3;
+	readyState = FakeWebSocket.CONNECTING;
+	sent: string[] = [];
+	onopen: ((e: Event) => void) | null = null;
+	onmessage: ((e: MessageEvent) => void) | null = null;
+	onerror: (() => void) | null = null;
+	onclose: ((e: CloseEvent) => void) | null = null;
+	constructor(public url: string) {
+		FakeWebSocket.instances.push(this);
 	}
-}));
-vi.mock('cuelume', () => ({ play: vi.fn() }));
+	send(data: string) {
+		if (this.readyState !== FakeWebSocket.OPEN) throw new Error('socket not open');
+		this.sent.push(data);
+	}
+	close() {
+		this.readyState = FakeWebSocket.CLOSED;
+	}
+	open() {
+		this.readyState = FakeWebSocket.OPEN;
+		this.onopen?.(new Event('open'));
+	}
+	message(obj: unknown) {
+		this.onmessage?.({ data: JSON.stringify(obj) } as MessageEvent);
+	}
+	last() {
+		return JSON.parse(this.sent[this.sent.length - 1]);
+	}
+}
 
 let dispose: () => void;
+const sources: any[] = [];
 
 function make() {
 	let state!: VoiceState;
 	dispose = $effect.root(() => {
 		state = new VoiceState();
 	});
-	state.gemini_key = 'test-key';
+	state.phonic_key = 'test-key';
 	state.noise_suppression = false;
 	state.live_wanted = true;
 	vi.spyOn(state, 'load_thinking_sound').mockResolvedValue();
 	return state;
 }
 
-function session() {
-	return {
-		conn: { ws: { readyState: WebSocket.OPEN as number } },
-		sendRealtimeInput: vi.fn(),
-		sendToolResponse: vi.fn(),
-		close: vi.fn()
-	};
-}
-
-function callbacks() {
-	return (connect.mock.lastCall![0] as LiveConnectParameters).callbacks;
-}
-
-function setup_complete() {
-	callbacks().onmessage({ setupComplete: {}, text: undefined, data: undefined });
+function socket() {
+	return FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
 }
 
 async function started() {
-	await vi.waitFor(() => expect(connect).toHaveBeenCalled());
+	await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+}
+
+function setup() {
+	const s = socket();
+	s.open();
+	s.message({ type: 'ready_to_start_conversation' });
+	s.message({ type: 'conversation_created', conversation_id: 'conv_test' });
+	return s;
 }
 
 beforeEach(() => {
 	localStorage.clear();
-	connect.mockReset();
+	FakeWebSocket.instances = [];
+	sources.length = 0;
+	vi.stubGlobal('WebSocket', FakeWebSocket);
 	vi.spyOn(navigator.mediaDevices, 'getUserMedia').mockResolvedValue({
 		getTracks: () => [{ stop: vi.fn() }]
 	} as unknown as MediaStream);
@@ -74,6 +97,17 @@ beforeEach(() => {
 			createScriptProcessor() {
 				return { connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null };
 			}
+			createBuffer(_channels: number, length: number, rate: number) {
+				return {
+					duration: length / rate,
+					getChannelData: () => new Float32Array(length)
+				};
+			}
+			createBufferSource() {
+				const source = { connect: vi.fn(), start: vi.fn(), stop: vi.fn(), buffer: null, onended: null };
+				sources.push(source);
+				return source;
+			}
 			close() {
 				return Promise.resolve();
 			}
@@ -89,71 +123,48 @@ afterEach(() => {
 });
 
 describe('voice connection lifecycle', () => {
-	it('waits for setup after transport open before greeting or sending audio', async () => {
+	it('waits for the Phonic setup handshake before greeting or sending audio', async () => {
 		const v = make();
-		const s = session();
-		connect.mockResolvedValue(s);
-		v.fail_streak = 4;
 		const attempt = v.connectLive();
 		await started();
-		callbacks().onopen?.();
-		v.gemini_process_audio({} as AudioProcessingEvent);
+		const s = socket();
+		v.phonic_process_audio({} as AudioProcessingEvent);
 		expect(v.recording).toBe(false);
-		expect(v.fail_streak).toBe(4);
-		expect(s.sendRealtimeInput).not.toHaveBeenCalled();
-		setup_complete();
+		expect(s.sent).toHaveLength(0);
+		s.open();
+		s.message({ type: 'ready_to_start_conversation' });
+		expect(s.last().type).toBe('config');
+		expect(s.last().input_format).toBe('pcm_16000');
+		s.message({ type: 'conversation_created', conversation_id: 'conv_test' });
 		await attempt;
 		expect(v.recording).toBe(true);
-		expect(s.sendRealtimeInput).toHaveBeenCalledExactlyOnceWith({ text: 'Hello' });
+		expect(s.last()).toMatchObject({ type: 'config', welcome_message: 'Hello' });
 	});
 
-	it('waits for the session if setup arrives first', async () => {
+	it('stops authentication rejection immediately and closes the socket', async () => {
 		const v = make();
-		const s = session();
-		let resolve!: (value: typeof s) => void;
-		connect.mockReturnValue(new Promise((done) => (resolve = done)));
 		const attempt = v.connectLive();
 		await started();
-		setup_complete();
-		expect(v.recording).toBe(false);
-		resolve(s);
-		await attempt;
-		expect(v.recording).toBe(true);
-		expect(s.sendRealtimeInput).toHaveBeenCalledOnce();
-	});
-
-	it('stops authentication rejection immediately and closes a late session', async () => {
-		const v = make();
-		const s = session();
-		let resolve!: (value: typeof s) => void;
-		connect.mockReturnValue(new Promise((done) => (resolve = done)));
-		const attempt = v.connectLive();
-		await started();
-		callbacks().onopen?.();
-		callbacks().onclose?.(
-			new CloseEvent('close', { code: 1008, reason: 'invalid authentication credentials' })
-		);
+		const s = socket();
+		s.open();
+		s.readyState = FakeWebSocket.OPEN;
+		s.onclose?.(new CloseEvent('close', { code: 1008, reason: 'invalid authentication' }));
 		await attempt;
 		expect(v.live_wanted).toBe(false);
 		expect(v.recording).toBe(false);
 		expect(v.connecting).toBe(false);
 		expect(v.pending_reconnect).toBe(false);
-		expect(v.gemini_live_mic_stream).toBeNull();
+		expect(v.phonic_live_mic_stream).toBeNull();
 		expect(v.toasts.filter((t) => t.t === 'e')).toHaveLength(1);
-		resolve(s);
-		await vi.waitFor(() => expect(s.close).toHaveBeenCalledOnce());
-		expect(s.sendRealtimeInput).not.toHaveBeenCalled();
-		expect(connect).toHaveBeenCalledOnce();
 	});
 
-	it('settles a close after setup even if the SDK session promise never resolves', async () => {
+	it('settles a close after setup and starts reconnecting', async () => {
 		const v = make();
-		connect.mockReturnValue(new Promise(() => {}));
 		vi.spyOn(v, 'auto_reconnect').mockResolvedValue();
 		const attempt = v.connectLive();
 		await started();
-		setup_complete();
-		callbacks().onclose?.(new CloseEvent('close', { code: 1006 }));
+		const s = setup();
+		s.onclose?.(new CloseEvent('close', { code: 1006 }));
 		await attempt;
 		expect(v.connecting).toBe(false);
 		expect(v.recording).toBe(false);
@@ -162,27 +173,23 @@ describe('voice connection lifecycle', () => {
 
 	it('blocks every send while the socket is closing', async () => {
 		const v = make();
-		const s = session();
-		connect.mockResolvedValue(s);
 		const attempt = v.connectLive();
 		await started();
-		setup_complete();
+		const s = setup();
 		await attempt;
-		s.sendRealtimeInput.mockClear();
-		s.conn.ws.readyState = WebSocket.CLOSING;
-		v.gemini_process_audio({} as AudioProcessingEvent);
+		s.sent = [];
+		s.readyState = FakeWebSocket.CLOSING;
+		v.phonic_process_audio({} as AudioProcessingEvent);
 		v.toggle_quiet_mode();
-		v.send_gemini_tool_response({ functionResponses: [] });
+		v.send_phonic_tool_response({ type: 'tool_call_output' });
 		v.push_staleness_notice(v.active_note!);
 		await v.sendChatMessage('hello');
-		expect(v.gemini_live_can_send()).toBe(false);
-		expect(s.sendRealtimeInput).not.toHaveBeenCalled();
-		expect(s.sendToolResponse).not.toHaveBeenCalled();
+		expect(v.phonic_live_can_send()).toBe(false);
+		expect(s.sent).toHaveLength(0);
 	});
 
-	it('bounds a connection attempt before transport open', async () => {
+	it('bounds a connection attempt before the setup handshake', async () => {
 		const v = make();
-		connect.mockReturnValue(new Promise(() => {}));
 		vi.spyOn(v, 'auto_reconnect').mockResolvedValue();
 		vi.useFakeTimers();
 		const attempt = v.connectLive();
@@ -197,16 +204,16 @@ describe('voice connection lifecycle', () => {
 	it('exhausts transient retries even when every transport opens', async () => {
 		const v = make();
 		vi.spyOn(v, 'add_toast');
-		connect.mockImplementation((p: LiveConnectParameters) => {
-			p.callbacks.onopen?.();
-			p.callbacks.onclose?.(new CloseEvent('close', { code: 1006 }));
-			return Promise.resolve(session());
-		});
 		vi.useFakeTimers();
 		v.trigger_reconnect();
 		await started();
-		await vi.advanceTimersByTimeAsync(30000);
-		expect(connect).toHaveBeenCalledTimes(5);
+		for (let i = 0; i < 8; i++) {
+			const s = socket();
+			if (!s) break;
+			s.open();
+			s.onclose?.(new CloseEvent('close', { code: 1006 }));
+			await vi.advanceTimersByTimeAsync(10000);
+		}
 		expect(v.live_wanted).toBe(false);
 		expect(v.reconnecting).toBe(false);
 		expect(v.add_toast).toHaveBeenCalledWith('voice dropped — tap the mic to retry', 'e');
@@ -220,11 +227,49 @@ describe('voice connection lifecycle', () => {
 		expect(v.reconnecting).toBe(true);
 		v.cleanup();
 		v.live_wanted = true;
-		v.gemini_live_closing = false;
+		v.phonic_live_closing = false;
 		v.reconnecting = true;
 		await vi.advanceTimersByTimeAsync(400);
-		expect(connect).not.toHaveBeenCalled();
+		expect(FakeWebSocket.instances).toHaveLength(0);
 		expect(v.reconnecting).toBe(true);
+	});
+
+	it('schedules audio chunks back to back without gaps', async () => {
+		const v = make();
+		const attempt = v.connectLive();
+		await started();
+		const s = setup();
+		await attempt;
+		const samples = 480;
+		const pcm = new Int16Array(samples);
+		const audio = btoa(String.fromCharCode(...new Uint8Array(pcm.buffer)));
+		s.message({ type: 'audio_chunk', audio, text: 'hi' });
+		s.message({ type: 'audio_chunk', audio, text: '' });
+		expect(sources).toHaveLength(2);
+		expect(sources[1].start.mock.calls[0][0] - sources[0].start.mock.calls[0][0]).toBeCloseTo(
+			samples / 24000,
+			5
+		);
+	});
+
+	it('merges streamed user transcript deltas into one message per turn', async () => {
+		const v = make();
+		const attempt = v.connectLive();
+		await started();
+		const s = setup();
+		await attempt;
+		s.message({ type: 'user_started_speaking' });
+		s.message({ type: 'input_text', text: 'What' });
+		s.message({ type: 'input_text', text: 'do' });
+		s.message({ type: 'input_text', text: 'you' });
+		s.message({ type: 'input_text', text: 'think?' });
+		s.message({ type: 'user_finished_speaking' });
+		s.message({ type: 'input_text', text: 'Really?' });
+		expect(v.chat_messages).toEqual([{ role: 'user', content: 'What do you think? Really?' }]);
+		s.message({ type: 'assistant_started_speaking' });
+		s.message({ type: 'user_started_speaking' });
+		s.message({ type: 'input_text', text: 'Next' });
+		expect(v.chat_messages.at(-1)).toEqual({ role: 'user', content: 'Next' });
 	});
 
 	it('uses groq text chat when voice is off', async () => {
@@ -246,14 +291,14 @@ describe('voice connection lifecycle', () => {
 
 	it('ends a failed token request without opening a socket', async () => {
 		const v = make();
-		v.gemini_key = '';
+		v.phonic_key = '';
 		vi.spyOn(globalThis, 'fetch').mockResolvedValue(
 			Response.json({ e: 'voice authentication unavailable' }, { status: 503 })
 		);
 		await v.connectLive();
-		expect(connect).not.toHaveBeenCalled();
+		expect(FakeWebSocket.instances).toHaveLength(0);
 		expect(v.live_wanted).toBe(false);
-		expect(v.gemini_live_mic_stream).toBeNull();
+		expect(v.phonic_live_mic_stream).toBeNull();
 		expect(v.toasts.filter((t) => t.t === 'e')).toHaveLength(1);
 	});
 });

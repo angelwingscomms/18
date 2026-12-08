@@ -3,7 +3,7 @@ import { expect } from 'e2e';
 
 test.beforeEach(async ({ app, browser }) => {
 	await browser.addInitScript(() => {
-		localStorage.setItem('gemini_key', 'test-key');
+		localStorage.setItem('phonic_key', 'test-key');
 		localStorage.setItem('noise_suppression', 'false');
 		Reflect.set(window, 'voice_connections', 0);
 		navigator.mediaDevices.getUserMedia = async () =>
@@ -29,7 +29,7 @@ test.beforeEach(async ({ app, browser }) => {
 		}
 		window.WebSocket = new Proxy(WebSocket, {
 			construct(target, args) {
-				return String(args[0]).includes('generativelanguage.googleapis.com')
+				return String(args[0]).includes('api.phonic.ai')
 					? new VoiceSocket()
 					: Reflect.construct(target, args);
 			}
@@ -52,7 +52,7 @@ test('text input stays visible and preserves its draft across voice start and st
 	await browser.evaluate(() => {
 		Reflect.get(window, 'voice_socket').onmessage(
 			new MessageEvent('message', {
-				data: JSON.stringify({ setupComplete: {} })
+				data: JSON.stringify({ type: 'conversation_created', conversation_id: 'conv_test' })
 			})
 		);
 		return true;
@@ -66,7 +66,7 @@ test('text input stays visible and preserves its draft across voice start and st
 	await browser.evaluate(() => {
 		Reflect.get(window, 'voice_socket').onmessage(
 			new MessageEvent('message', {
-				data: JSON.stringify({ setupComplete: {} })
+				data: JSON.stringify({ type: 'conversation_created', conversation_id: 'conv_test' })
 			})
 		);
 		return true;
@@ -93,6 +93,8 @@ test('authentication rejection ends voice without reconnecting', async ({ browse
 	});
 	await expect(browser.locator('.chat-input-row')).toBeVisible();
 	await expect(browser.locator('body')).toContainText('voice authentication failed');
-	await browser.evaluate(() => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 1000)));
+	await browser.evaluate(
+		() => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 1000))
+	);
 	expect(await browser.evaluate(() => Reflect.get(window, 'voice_connections'))).toBe(1);
 });

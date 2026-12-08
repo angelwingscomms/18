@@ -85,7 +85,7 @@
 				</section>
 
 				<section class="setting-section">
-					<h3 class="setting-label">Gemini Live voice</h3>
+					<h3 class="setting-label">Phonic voice</h3>
 					<button
 						type="button"
 						class="select-btn"
@@ -190,8 +190,8 @@
 					<input
 						type="password"
 						class="key-input"
-						placeholder="Gemini API key"
-						bind:value={v.gemini_key}
+						placeholder="Phonic API key"
+						bind:value={v.phonic_key}
 					/>
 					<input
 						type="password"
@@ -217,7 +217,7 @@
 				<section class="setting-section">
 					<h3 class="setting-label">Custom system prompt</h3>
 					<span class="toggle-desc" style="margin-top:-4px"
-						>Appended to the base system prompt sent to Gemini.</span
+						>Appended to the base system prompt sent to the voice model.</span
 					>
 					<textarea
 						class="prompt-input"

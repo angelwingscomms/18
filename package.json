@@ -44,7 +44,7 @@
 		"wrangler": "^4.97.0"
 	},
 	"dependencies": {
-		"@google/genai": "^2.10.0",
+		"@firecrawl/anydoc-wasm": "^0.2.5",
 		"@paystack/inline-js": "^2.23.1",
 		"@qdrant/js-client-rest": "^1.18.0",
 		"@sapphi-red/web-noise-suppressor": "^0.3.5",

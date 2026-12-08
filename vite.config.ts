@@ -14,6 +14,9 @@ export default defineConfig({
 			adapter: adapter()
 		})
 	],
+	optimizeDeps: {
+		exclude: ['@firecrawl/anydoc-wasm']
+	},
 	server: {
 		headers: {
 			'Cross-Origin-Opener-Policy': 'same-origin',

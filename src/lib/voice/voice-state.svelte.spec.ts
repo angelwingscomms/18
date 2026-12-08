@@ -324,3 +324,29 @@ describe('VoiceState AI-edit signal', () => {
 		expect(v.ai_edit_signal?.note_id).toBe(id);
 	});
 });
+
+describe('VoiceState voice settings', () => {
+	it('ignores stale Gemini model and voice values from localStorage', () => {
+		localStorage.setItem('model', 'gemini-3.1-flash-live-preview');
+		localStorage.setItem('voice_name', 'Kore');
+		const v = make();
+		expect(v.model).toBe('phonic-1.1');
+		expect(v.voice_name).toBe('sabrina');
+	});
+
+	it('migrates stored phonic-1 to phonic-1.1 once', () => {
+		localStorage.setItem('model', 'phonic-1');
+		const v1 = make();
+		expect(v1.model).toBe('phonic-1.1');
+		localStorage.setItem('model', 'phonic-1');
+		const v2 = make();
+		expect(v2.model).toBe('phonic-1');
+	});
+
+	it('normalizes a known voice name and rejects an unknown one', () => {
+		const v = make();
+		expect(v.change_voice('Sabrina')).toContain('Sabrina');
+		expect(v.voice_name).toBe('sabrina');
+		expect(v.change_voice('not-a-voice')).toContain('unknown voice');
+	});
+});

@@ -1,12 +1,12 @@
 import { browser } from '$app/environment';
 import { getContext, setContext, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
-import { get_tool_declarations, tool_handlers } from './gemini-live-dispatcher';
+import { get_phonic_tools, tool_handlers } from './phonic-live-dispatcher';
 import type { Chat, ChatMsg, Note } from './types';
 import { apply_edit } from './note_edit';
 import { reconcile_note, reconcile_tombstone } from './note_sync';
 import { play } from 'cuelume';
-import { model_options } from './types';
+import { model_options, voice_options } from './types';
 
 function new_note_id() {
 	return crypto.randomUUID();
@@ -63,20 +63,36 @@ function load_notes(): Record<string, Note> {
 const SYS = `You are a helpful voice assistant. Keep responses extremely short — 1-3 sentences. Plain language, like talking to a friend. When the conversation starts, greet the user.
 
 You have a tool called exa_search that searches the web. Only use exa_search when the user specifically asks you to search the web. Do not search on your own initiative.
-You also have a tool called web_fetch that fetches and reads the content of a specific URL. Use it when the user gives you a URL and asks you to read, summarize, or analyze its content. You can paginate through long pages using offset/limit.
+You also have a tool called fetch_page that fetches and reads the content of a specific URL. Use it when the user gives you a URL and asks you to read, summarize, or analyze its content. You can paginate through long pages using offset/limit.
 
 You also have a tool called clear_chat that clears all chat messages. Before calling clear_chat, you must ask the user for confirmation. Only proceed if the user explicitly confirms.
 
 You have note tools for working with the user's notes. Notes are identified by short handles like "n1", "n2" — never invent or guess a handle, use exactly what manage_notes(list), read_note, search_notes, or the [NOTES] block below gives you. Tools: read_note, edit_note (surgical exact-text replace — if it errors, the current content is included so you can retry immediately), write_note (replace a note's entire content — prefer this over chaining several edit_note calls when rewriting or restructuring most of a note), insert_note (insert text after a given line number without needing to match existing text), search_notes (semantic search across all the user's notes, for when they describe a note by topic instead of by name), and manage_notes for everything else — list all notes, create one, delete one, rename one, or focus one as the active note — by passing an action of "list"/"create"/"delete"/"rename"/"focus". The current notes and the active note's content are included below in a [NOTES] block, kept fresh at the start of each connection — trust it instead of calling read_note first, unless the user tells you a note changed or you see a "[notes] ... was just edited by the user" message, in which case re-read that note before editing it. Always refer to a note by its title when talking to the user, never by its handle or id.
 
-The user can send you images. When you receive an image, acknowledge and describe what you see if asked.
+The user can type messages to you as well as talk. Reply to typed messages normally.
 
 You have three tools for controlling this conversation, and they mean different things — do not confuse them:
 - stay_quiet: mute your voice and hide your chat replies, but keep listening and keep working normally, including calling tools. Call this when the user says things like "stay quiet", "stop talking", "shush", "quiet down", or otherwise wants a break from hearing/seeing you but not from you listening. While quiet mode is active you must say nothing out loud and send no chat text at all, until resume_talking is called — this is enforced by muting your speaker as a backstop, but you should still behave as if fully silent.
-- resume_talking: unmute your voice and start replying normally again. Call this when the user asks you to resume, unmute, stop being quiet, or calls your name / addresses you directly (e.g. "Gemini", "hey chat", "hey live", "live", "chat") while quiet mode is active.
+- resume_talking: unmute your voice and start replying normally again. Call this when the user asks you to resume, unmute, stop being quiet, or calls your name / addresses you directly (e.g. "Phonic", "hey chat", "hey live", "live", "chat") while quiet mode is active.
 - end_chat: actually end the conversation and disconnect. Call this only when the user clearly wants to end the session for good (e.g. "end chat", "hang up", "disconnect", "we're done"), never just because they want quiet. After end_chat the user must manually reconnect to talk to you again.
 If you receive a message beginning with "quiet mode on", the user manually muted you from the UI — behave exactly as if you had just called stay_quiet.`;
 const KEY = Symbol('voice');
+
+function stored_option(key: string, options: { v: string }[], fallback: string): string {
+	if (!browser) return fallback;
+	const v = localStorage.getItem(key);
+	return v && options.some((o) => o.v === v) ? v : fallback;
+}
+
+function stored_model(): string {
+	if (!browser) return model_options[0].v;
+	const v = localStorage.getItem('model');
+	if (v === 'phonic-1' && !localStorage.getItem('model_v1_1_migrated')) {
+		localStorage.setItem('model_v1_1_migrated', '1');
+		return model_options[0].v;
+	}
+	return v && model_options.some((o) => o.v === v) ? v : model_options[0].v;
+}
 
 export function set_voice_state(state: VoiceState) {
 	setContext(KEY, state);
@@ -97,21 +113,20 @@ export class VoiceState {
 	note_dictation_chunks: Blob[] = [];
 	note_dictation_mic_stream: MediaStream | null = null;
 	note_dictation_cursor = 0;
-	gemini_live_session: any = null;
-	gemini_live_audio_ctx: AudioContext | null = null;
-	gemini_live_audio_gain: GainNode | null = null;
-	gemini_live_voice_gain: GainNode | null = null;
-	gemini_live_mic_stream: MediaStream | null = null;
-	gemini_live_processor: ScriptProcessorNode | null = null;
-	gemini_live_audio_queue: AudioBuffer[] = [];
-	gemini_live_audio_playing = false;
-	gemini_live_current_source: AudioBufferSourceNode | null = null;
+	phonic_live_session: any = null;
+	phonic_live_audio_ctx: AudioContext | null = null;
+	phonic_live_audio_gain: GainNode | null = null;
+	phonic_live_voice_gain: GainNode | null = null;
+	phonic_live_mic_stream: MediaStream | null = null;
+	phonic_live_processor: ScriptProcessorNode | null = null;
+	phonic_live_audio_sources: AudioBufferSourceNode[] = [];
+	phonic_live_next_play_time = 0;
 
 	pending_clear = $state(false);
 	pending_images = $state<string[]>([]);
 
-	gemini_live_healthy = false;
-	gemini_live_closing = false;
+	phonic_live_healthy = false;
+	phonic_live_closing = false;
 	connecting = $state(false);
 	tool_call_pending = false;
 	goaway_received = false;
@@ -145,16 +160,18 @@ export class VoiceState {
 	chat_input_ref: HTMLTextAreaElement | null = null;
 
 	output_turn_active = false;
+	user_turn_index: number | null = null;
+	suppress_input_text: string | null = null;
 
-	model = $state((browser && localStorage.getItem('model')) || model_options[0].v);
-	voice_name = $state((browser && localStorage.getItem('voice_name')) || 'Kore');
+	model = $state(stored_model());
+	voice_name = $state(stored_option('voice_name', voice_options, 'sabrina'));
 	noise_suppression = $state(browser && localStorage.getItem('noise_suppression') !== 'false');
 	voice_gain = $state(browser ? parseFloat(localStorage.getItem('voice_gain') ?? '1') : 1);
 	quiet = $state(browser && localStorage.getItem('quiet') === 'true');
 	use_tab = $state(browser && localStorage.getItem('use_tab') === 'true');
 	fold_lines = $state(browser && localStorage.getItem('fold_lines') !== 'false');
 	tab_size = $state(browser ? parseInt(localStorage.getItem('tab_size') ?? '1', 10) || 1 : 1);
-	gemini_key = $state((browser && localStorage.getItem('gemini_key')) || '');
+	phonic_key = $state((browser && localStorage.getItem('phonic_key')) || '');
 	exa_key = $state((browser && localStorage.getItem('exa_key')) || '');
 	openrouter_key = $state((browser && localStorage.getItem('openrouter_key')) || '');
 	groq_key = $state((browser && localStorage.getItem('groq_key')) || '');
@@ -261,7 +278,7 @@ export class VoiceState {
 			if (browser) localStorage.setItem('tab_size', String(this.tab_size));
 		});
 		$effect(() => {
-			if (browser) localStorage.setItem('gemini_key', this.gemini_key);
+			if (browser) localStorage.setItem('phonic_key', this.phonic_key);
 		});
 		$effect(() => {
 			if (browser) localStorage.setItem('exa_key', this.exa_key);
@@ -304,8 +321,8 @@ export class VoiceState {
 		});
 		$effect(() => {
 			const g = this.voice_gain;
-			if (this.gemini_live_voice_gain) {
-				this.gemini_live_voice_gain.gain.value = g;
+			if (this.phonic_live_voice_gain) {
+				this.phonic_live_voice_gain.gain.value = g;
 			}
 		});
 		$effect(() => {
@@ -353,7 +370,7 @@ export class VoiceState {
 	}
 
 	cleanup() {
-		if (this.gemini_live_closing) return;
+		if (this.phonic_live_closing) return;
 		this.log('cleanup: starting');
 		this.live_wanted = false;
 		this.session_gen++;
@@ -362,8 +379,8 @@ export class VoiceState {
 		this.cancel_live_connect = null;
 		this.session_resumption_handle = null;
 		this.last_open_at = 0;
-		this.gemini_live_closing = true;
-		this.gemini_live_healthy = false;
+		this.phonic_live_closing = true;
+		this.phonic_live_healthy = false;
 		this.recording = false;
 		this.connecting = false;
 		this.reconnecting = false;
@@ -376,8 +393,8 @@ export class VoiceState {
 		this.interrupt_audio();
 		this.drop_audio_graph();
 
-		const session = this.gemini_live_session;
-		this.gemini_live_session = null;
+		const session = this.phonic_live_session;
+		this.phonic_live_session = null;
 		if (session) {
 			try {
 				session.close();
@@ -390,35 +407,34 @@ export class VoiceState {
 	}
 
 	drop_audio_graph() {
-		if (this.gemini_live_processor) {
-			this.gemini_live_processor.onaudioprocess = null;
-			this.gemini_live_processor.disconnect();
-			this.gemini_live_processor = null;
+		if (this.phonic_live_processor) {
+			this.phonic_live_processor.onaudioprocess = null;
+			this.phonic_live_processor.disconnect();
+			this.phonic_live_processor = null;
 		}
-		if (this.gemini_live_voice_gain) {
-			this.gemini_live_voice_gain.disconnect();
-			this.gemini_live_voice_gain = null;
+		if (this.phonic_live_voice_gain) {
+			this.phonic_live_voice_gain.disconnect();
+			this.phonic_live_voice_gain = null;
 		}
 		if (this.rnnoise_node) {
 			(this.rnnoise_node as any).destroy?.();
 			this.rnnoise_node.disconnect();
 			this.rnnoise_node = null;
 		}
-		if (this.gemini_live_mic_stream) {
-			this.gemini_live_mic_stream.getTracks().forEach((t) => t.stop());
-			this.gemini_live_mic_stream = null;
+		if (this.phonic_live_mic_stream) {
+			this.phonic_live_mic_stream.getTracks().forEach((t) => t.stop());
+			this.phonic_live_mic_stream = null;
 		}
-		if (this.gemini_live_audio_gain) {
-			this.gemini_live_audio_gain.disconnect();
-			this.gemini_live_audio_gain = null;
+		if (this.phonic_live_audio_gain) {
+			this.phonic_live_audio_gain.disconnect();
+			this.phonic_live_audio_gain = null;
 		}
-		if (this.gemini_live_audio_ctx) {
-			this.gemini_live_audio_ctx.close();
-			this.gemini_live_audio_ctx = null;
+		if (this.phonic_live_audio_ctx) {
+			this.phonic_live_audio_ctx.close();
+			this.phonic_live_audio_ctx = null;
 		}
-		this.gemini_live_audio_queue = [];
-		this.gemini_live_audio_playing = false;
-		this.gemini_live_current_source = null;
+		this.phonic_live_audio_sources = [];
+		this.phonic_live_next_play_time = 0;
 	}
 
 	toggleMicMute() {
@@ -426,8 +442,8 @@ export class VoiceState {
 	}
 
 	apply_speaker_gain() {
-		if (this.gemini_live_audio_gain) {
-			this.gemini_live_audio_gain.gain.value = this.audio_muted || this.quiet_mode ? 0 : 1;
+		if (this.phonic_live_audio_gain) {
+			this.phonic_live_audio_gain.gain.value = this.audio_muted || this.quiet_mode ? 0 : 1;
 		}
 	}
 
@@ -439,11 +455,11 @@ export class VoiceState {
 			this.pending_quiet = false;
 			this.interrupt_audio();
 			this.apply_speaker_gain();
-			if (this.gemini_live_can_send()) {
-				try {
-					this.gemini_live_session.sendRealtimeInput({ text: 'quiet mode on' });
-				} catch {}
-			}
+			this.send_phonic({
+				type: 'add_system_message',
+				system_message:
+					'quiet mode on: say nothing out loud and send no chat text until resume_talking is called. Keep listening and working normally.'
+			});
 		}
 	}
 
@@ -461,23 +477,30 @@ export class VoiceState {
 		this.quiet_mode = false;
 		this.pending_quiet = false;
 		this.apply_speaker_gain();
-		return this.gemini_live_session ? 'Unmuted — you can talk again.' : 'Unmuted.';
+		this.send_phonic({
+			type: 'add_system_message',
+			system_message: 'quiet mode off: resume replying normally.'
+		});
+		return this.phonic_live_session ? 'Unmuted — you can talk again.' : 'Unmuted.';
 	}
 
 	change_voice(voice_name?: string): string {
 		if (!voice_name) return 'Error: voice_name is required.';
-		this.voice_name = voice_name;
-		if (this.gemini_live_session) {
+		const wanted = voice_name.trim().toLowerCase();
+		const match = voice_options.find((o) => o.v === wanted || o.l.toLowerCase() === wanted);
+		if (!match) return `Error: unknown voice "${voice_name}".`;
+		this.voice_name = match.v;
+		if (this.phonic_live_session) {
 			this.trigger_reconnect();
-			return `Changed voice to "${voice_name}" and restarting the live session to apply it.`;
+			return `Changed voice to "${match.l}" and restarting the live session to apply it.`;
 		}
-		return `Changed voice to "${voice_name}".`;
+		return `Changed voice to "${match.l}".`;
 	}
 
 	async startNoteDictation() {
 		if (this.note_dictating) return;
 		const stream =
-			this.gemini_live_mic_stream ||
+			this.phonic_live_mic_stream ||
 			(await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null));
 		if (!stream) return;
 		this.note_dictation_mic_stream = stream;
@@ -491,7 +514,7 @@ export class VoiceState {
 			this.note_dictation_media_recorder = null;
 			if (
 				this.note_dictation_mic_stream &&
-				this.note_dictation_mic_stream !== this.gemini_live_mic_stream
+				this.note_dictation_mic_stream !== this.phonic_live_mic_stream
 			) {
 				this.note_dictation_mic_stream.getTracks().forEach((t) => t.stop());
 			}
@@ -544,19 +567,19 @@ export class VoiceState {
 			this.voice_name,
 			this.noise_suppression,
 			this.system_prompt,
-			this.gemini_key
+			this.phonic_key
 		].join('\x1f');
 	}
 
 	async toggleVoiceChat() {
-		if (this.live_wanted || this.gemini_live_session || this.connecting || this.reconnecting) {
+		if (this.live_wanted || this.phonic_live_session || this.connecting || this.reconnecting) {
 			this.live_wanted = false;
 			this.cleanup();
 			return;
 		}
 		this.stopChat();
 		this.live_wanted = true;
-		this.gemini_live_closing = false;
+		this.phonic_live_closing = false;
 		this.goaway_received = false;
 		this.fail_streak = 0;
 		this.pending_reconnect = false;
@@ -566,13 +589,13 @@ export class VoiceState {
 	async connectLive() {
 		if (this.connecting) return;
 		this.connecting = true;
-		this.gemini_live_healthy = false;
+		this.phonic_live_healthy = false;
 		this.recording = false;
 		const gen = ++this.session_gen;
 		let setup_timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			this.add_toast('Connecting voice...');
-			let key = this.gemini_key.trim();
+			let key = this.phonic_key.trim();
 			if (gen !== this.session_gen || !this.live_wanted) return;
 			const cfg = this.live_cfg();
 
@@ -583,12 +606,12 @@ export class VoiceState {
 				audioCtx.close();
 				return;
 			}
-			this.gemini_live_mic_stream = stream;
-			this.gemini_live_audio_ctx = audioCtx;
+			this.phonic_live_mic_stream = stream;
+			this.phonic_live_audio_ctx = audioCtx;
 			const outputGain = audioCtx.createGain();
 			outputGain.gain.value = this.audio_muted || this.quiet_mode ? 0 : 1;
 			outputGain.connect(audioCtx.destination);
-			this.gemini_live_audio_gain = outputGain;
+			this.phonic_live_audio_gain = outputGain;
 			this.load_thinking_sound();
 
 			const micSource = audioCtx.createMediaStreamSource(stream);
@@ -614,35 +637,34 @@ export class VoiceState {
 				} catch {}
 			}
 			if (gen !== this.session_gen || !this.live_wanted) {
-				if (this.gemini_live_audio_ctx === audioCtx) this.drop_audio_graph();
+				if (this.phonic_live_audio_ctx === audioCtx) this.drop_audio_graph();
 				return;
 			}
 
 			const voiceGain = audioCtx.createGain();
 			voiceGain.gain.value = this.voice_gain;
-			this.gemini_live_voice_gain = voiceGain;
+			this.phonic_live_voice_gain = voiceGain;
 			(processorSource ?? micSource).connect(voiceGain);
 
-			const processor = audioCtx.createScriptProcessor(2048, 1, 1);
-			processor.onaudioprocess = this.gemini_process_audio;
+			const processor = audioCtx.createScriptProcessor(1024, 1, 1);
+			processor.onaudioprocess = this.phonic_process_audio;
 			voiceGain.connect(processor);
 			const micGain = audioCtx.createGain();
 			micGain.gain.value = 0;
 			processor.connect(micGain);
 			micGain.connect(audioCtx.destination);
-			this.gemini_live_processor = processor;
+			this.phonic_live_processor = processor;
 			if (gen !== this.session_gen || !this.live_wanted) {
-				if (this.gemini_live_audio_ctx === audioCtx) this.drop_audio_graph();
+				if (this.phonic_live_audio_ctx === audioCtx) this.drop_audio_graph();
 				return;
 			}
 
-			const { GoogleGenAI } = await import('@google/genai');
 			if (!key) {
-				const res = await fetch('/api/voice/gemini-live/key', {
+				const res = await fetch('/api/voice/phonic/key', {
 					signal: AbortSignal.timeout(15000)
 				});
 				const d = (await res.json()) as {
-					k?: string; // single-use voice token
+					k?: string; // short-lived session token
 					e?: string; // public error
 				};
 				if (!res.ok || typeof d.k !== 'string' || !d.k.trim()) {
@@ -651,7 +673,10 @@ export class VoiceState {
 				key = d.k.trim();
 			}
 			if (gen !== this.session_gen || !this.live_wanted) return;
-			const ai = new GoogleGenAI({ apiKey: key, httpOptions: { apiVersion: 'v1alpha' } });
+			const session = new WebSocket(
+				`wss://api.phonic.ai/v1/sts/ws?session_token=${encodeURIComponent(key)}`
+			);
+			this.phonic_live_session = session;
 			let setup_complete!: () => void;
 			const setup = new Promise<void>((resolve) => {
 				setup_complete = resolve;
@@ -664,91 +689,78 @@ export class VoiceState {
 					this.handle_disconnect({ message: 'voice connection timed out' });
 				}
 			}, 15000);
-			const [session] = await Promise.race([
-				Promise.all([
-					ai.live
-						.connect({
+			const msgs = this.chat_messages.filter((m) => m.content);
+			const context_block = msgs.length
+				? `\n\n[CONTEXT]\n${msgs
+						.slice(-20)
+						.map((m) => `${m.role}: ${m.content}`)
+						.join('\n')}\n[/CONTEXT]`
+				: '';
+			const system_prompt = `${this.system_prompt ? `${SYS}\n\n${this.system_prompt}` : SYS}\n\n${this.notes_context_block()}${context_block}`;
+			let config_sent = false;
+			const send_config = () => {
+				if (config_sent) return;
+				config_sent = true;
+				try {
+					session.send(
+						JSON.stringify({
+							type: 'config',
 							model: this.model,
-							callbacks: {
-								onopen: () => {},
-								onmessage: (msg: any) => {
-									if (gen !== this.session_gen) return;
-									if (msg.setupComplete) setup_complete();
-									this.gemini_live_handle(msg);
-								},
-								onerror: (e: any) => {
-									if (gen !== this.session_gen) return;
-									this.log(
-										'onerror code=' +
-											e?.code +
-											' reason=' +
-											e?.reason +
-											' message=' +
-											e?.message +
-											' error=' +
-											(e?.error?.message ?? e?.error ?? '')
-									);
-									this.handle_disconnect(e);
-								},
-								onclose: (e?: any) => {
-									if (gen !== this.session_gen) return;
-									this.log(
-										'onclose code=' +
-											e?.code +
-											' reason="' +
-											e?.reason +
-											'" wasClean=' +
-											e?.wasClean
-									);
-									this.handle_disconnect(e);
-								}
-							},
-							config: {
-								responseModalities: ['AUDIO'] as any,
-								speechConfig: {
-									voiceConfig: {
-										prebuiltVoiceConfig: { voiceName: this.voice_name }
-									}
-								} as any,
-								systemInstruction: {
-									parts: [
-										{
-											text: `${this.system_prompt ? `${SYS}\n\n${this.system_prompt}` : SYS}\n\n${this.notes_context_block()}`
-										}
-									]
-								} as any,
-								tools: get_tool_declarations(),
-								contextWindowCompression: { slidingWindow: {} },
-								sessionResumption: this.session_resumption_handle
-									? ({ handle: this.session_resumption_handle } as any)
-									: {}
-							} as any
+							voice_id: this.voice_name,
+							system_prompt,
+							welcome_message: 'Hello',
+							input_format: 'pcm_16000',
+							output_format: 'pcm_24000',
+							tools: get_phonic_tools(),
+							generate_no_input_poke_text: true,
+							no_input_poke_sec: 30,
+							no_input_end_conversation_sec: 600
 						})
-						.then((session) => {
-							if (gen !== this.session_gen || !this.live_wanted || this.pending_reconnect) {
-								session.close();
-							} else {
-								this.gemini_live_session = session;
-							}
-							return session;
-						}),
-					setup
-				]),
-				cancelled
-			]);
+					);
+				} catch {}
+			};
+			session.onopen = send_config;
+			session.onmessage = (event: MessageEvent) => {
+				if (gen !== this.session_gen) return;
+				let msg: any;
+				try {
+					msg = JSON.parse(String(event.data));
+				} catch {
+					return;
+				}
+				if (msg.type === 'ready_to_start_conversation') {
+					send_config();
+				} else if (msg.type === 'conversation_created') {
+					setup_complete();
+				} else if (msg.type === 'error') {
+					this.log('phonic error: ' + JSON.stringify(msg.error ?? msg));
+					this.handle_disconnect({ reason: msg.error?.message ?? 'voice error' });
+				}
+				this.phonic_live_handle(msg);
+			};
+			session.onerror = () => {
+				if (gen !== this.session_gen) return;
+				this.handle_disconnect({ message: 'voice connection error' });
+			};
+			session.onclose = (e: CloseEvent) => {
+				if (gen !== this.session_gen) return;
+				this.log('onclose code=' + e.code + ' reason="' + e.reason + '"');
+				this.handle_disconnect({ code: e.code, reason: e.reason });
+			};
+			await Promise.race([setup, cancelled]);
 			if (gen !== this.session_gen || !this.live_wanted || this.pending_reconnect) {
 				try {
 					session.close();
 				} catch {}
-				if (this.gemini_live_audio_ctx === audioCtx) this.drop_audio_graph();
+				if (this.phonic_live_audio_ctx === audioCtx) this.drop_audio_graph();
 				return;
 			}
-			this.gemini_live_session = session;
-			this.gemini_live_healthy = true;
+			this.phonic_live_session = session;
+			this.phonic_live_healthy = true;
 			this.recording = true;
 			this.last_open_at = Date.now();
 			this.applied_live_cfg = cfg;
-			if (!this.gemini_live_can_send()) {
+			if (!this.phonic_live_can_send()) {
 				this.handle_disconnect();
 				return;
 			}
@@ -762,17 +774,6 @@ export class VoiceState {
 				this.add_toast('Voice connected');
 				play('sparkle');
 			}
-			const msgs = this.chat_messages.filter((m) => m.content);
-			const initial =
-				msgs.length > 0
-					? `[CONTEXT]\n${msgs
-							.slice(-20)
-							.map((m) => `${m.role}: ${m.content}`)
-							.join('\n')}\n[/CONTEXT]\n\nHello`
-					: 'Hello';
-			try {
-				session.sendRealtimeInput({ text: initial });
-			} catch {}
 		} catch (e) {
 			if (gen !== this.session_gen || this.pending_reconnect) return;
 			if (e instanceof DOMException && e.name === 'NotFoundError') {
@@ -806,12 +807,12 @@ export class VoiceState {
 	}
 
 	handle_disconnect(e?: { code?: number; reason?: string; message?: string }) {
-		this.gemini_live_healthy = false;
+		this.phonic_live_healthy = false;
 		this.recording = false;
 		if (e?.code === 1008 || e?.code === 1007) {
 			this.add_toast(
 				/auth|credential/i.test(e.reason || '')
-					? 'voice authentication failed — check the gemini api key'
+					? 'voice authentication failed — check the phonic api key'
 					: 'voice connection rejected: ' + (e.reason || 'check voice settings'),
 				'e'
 			);
@@ -827,9 +828,9 @@ export class VoiceState {
 	}
 
 	trigger_reconnect() {
-		if (!this.live_wanted || this.gemini_live_closing) return;
+		if (!this.live_wanted || this.phonic_live_closing) return;
 		this.pending_reconnect = true;
-		this.gemini_live_healthy = false;
+		this.phonic_live_healthy = false;
 		this.recording = false;
 		if (this.reconnecting || this.connecting) return;
 		void this.auto_reconnect();
@@ -844,8 +845,8 @@ export class VoiceState {
 				this.pending_reconnect = false;
 				this.interrupt_audio();
 				this.drop_audio_graph();
-				const session = this.gemini_live_session;
-				this.gemini_live_session = null;
+				const session = this.phonic_live_session;
+				this.phonic_live_session = null;
 				this.session_gen++;
 				if (session) {
 					try {
@@ -853,7 +854,7 @@ export class VoiceState {
 					} catch {}
 				}
 				if (this.live_cfg() !== this.applied_live_cfg) this.session_resumption_handle = null;
-				this.gemini_live_closing = false;
+				this.phonic_live_closing = false;
 				this.goaway_received = false;
 				this.fail_streak =
 					this.last_open_at && Date.now() - this.last_open_at > 15000 ? 1 : this.fail_streak + 1;
@@ -928,45 +929,60 @@ export class VoiceState {
 		} catch {}
 	}
 
-	gemini_process_audio = (e: AudioProcessingEvent) => {
-		if (this.voice_muted || this.gemini_live_closing) return;
-		if (!this.gemini_live_can_send()) return;
+	phonic_process_audio = (e: AudioProcessingEvent) => {
+		if (this.voice_muted || this.phonic_live_closing) return;
+		if (!this.phonic_live_can_send()) return;
 		const input = e.inputBuffer.getChannelData(0);
-		const nativeRate = this.gemini_live_audio_ctx?.sampleRate || 48000;
+		const nativeRate = this.phonic_live_audio_ctx?.sampleRate || 48000;
 		const targetRate = 16000;
 		const ratio = nativeRate / targetRate;
 		const outputLen = Math.floor(input.length / ratio);
 		const pcm16 = new Int16Array(outputLen);
 		for (let i = 0; i < outputLen; i++) {
-			pcm16[i] = Math.max(-32768, Math.min(32767, input[Math.floor(i * ratio)] * 32768));
+			const pos = i * ratio;
+			const i0 = Math.floor(pos);
+			const frac = pos - i0;
+			const a = input[i0] ?? 0;
+			const b = input[i0 + 1] ?? a;
+			const sample = a + (b - a) * frac;
+			pcm16[i] = Math.max(-32768, Math.min(32767, sample * 32768));
 		}
 		const bytes = new Uint8Array(pcm16.buffer);
 		let binary = '';
 		for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-		try {
-			if (this.gemini_live_can_send()) {
-				this.gemini_live_session.sendRealtimeInput({
-					audio: { data: btoa(binary), mimeType: 'audio/pcm;rate=16000' }
-				});
-			}
-		} catch {}
+		this.send_phonic({ type: 'audio_chunk', audio: btoa(binary) });
 	};
 
-	gemini_live_can_send() {
+	phonic_live_can_send() {
 		return Boolean(
-			this.gemini_live_session &&
+			this.phonic_live_session &&
 			this.recording &&
-			this.gemini_live_healthy &&
-			!this.gemini_live_closing &&
-			this.gemini_live_session.conn?.ws?.readyState === WebSocket.OPEN
+			this.phonic_live_healthy &&
+			!this.phonic_live_closing &&
+			this.phonic_live_session.readyState === WebSocket.OPEN
 		);
 	}
 
-	send_gemini_tool_response(input: Record<string, unknown>) {
-		if (!this.gemini_live_can_send() || this.gemini_live_closing) return;
+	send_phonic(msg: Record<string, unknown>): boolean {
+		if (!this.phonic_live_can_send() || this.phonic_live_closing) return false;
+		try {
+			this.phonic_live_session.send(JSON.stringify(msg));
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	send_generate_reply(message: string): boolean {
+		this.suppress_input_text = message;
+		return this.send_phonic({ type: 'generate_reply', user_message: message });
+	}
+
+	send_phonic_tool_response(input: Record<string, unknown>) {
+		if (!this.phonic_live_can_send() || this.phonic_live_closing) return;
 		this.tool_call_pending = false;
 		try {
-			this.gemini_live_session.sendToolResponse(input);
+			this.phonic_live_session.send(JSON.stringify(input));
 		} catch {}
 	}
 
@@ -1000,12 +1016,10 @@ export class VoiceState {
 	}
 
 	push_staleness_notice(note: Note) {
-		if (!this.gemini_live_can_send()) return;
-		try {
-			this.gemini_live_session.sendRealtimeInput({
-				text: `[notes] ${note.n} "${note.t}" was just edited by the user — re-read it before calling edit_note on it.`
-			});
-		} catch {}
+		this.send_phonic({
+			type: 'add_system_message',
+			system_message: `[notes] ${note.n} "${note.t}" was just edited by the user — re-read it before calling edit_note on it.`
+		});
 	}
 
 	signal_ai_edit(note_id: string, line: number) {
@@ -1209,7 +1223,7 @@ export class VoiceState {
 		);
 	}
 
-	async tool_web_fetch(url: string, offset = 1, limit = 2000): Promise<string> {
+	async tool_fetch_page(url: string, offset = 1, limit = 2000): Promise<string> {
 		const res = await fetch('/api/voice/web-fetch', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -1248,167 +1262,179 @@ export class VoiceState {
 		return 'Ending the chat now — reconnect manually to talk again.';
 	}
 
-	gemini_live_handle(msg: any) {
-		if (msg.sessionResumptionUpdate?.newHandle) {
-			this.session_resumption_handle = msg.sessionResumptionUpdate.newHandle;
-		}
-		if (msg.goAway) {
-			this.log('GoAway received, reason=' + (msg.goAway.reason || 'none'));
-			this.goaway_received = true;
-		}
-		if (msg.serverContent) {
-			console.log(
-				'[voice] serverContent:',
-				JSON.stringify({
-					...msg.serverContent,
-					modelTurn: msg.serverContent.modelTurn
-						? {
-								parts: msg.serverContent.modelTurn.parts?.map((p: any) => ({
-									...p,
-									inlineData: p.inlineData
-										? {
-												mimeType: p.inlineData.mimeType,
-												data: p.inlineData.data?.slice(0, 50) + '...'
-											}
-										: undefined
-								}))
-							}
-						: undefined
-				})
-			);
-		}
-		if (msg.toolCall?.functionCalls?.length) {
-			this.tool_call_pending = true;
-			const has_stay_quiet = msg.toolCall.functionCalls.some((c: any) => c.name === 'stay_quiet');
-			if (!has_stay_quiet) {
-				this.interrupt_audio();
-				this.start_thinking_sound();
-			}
-			(async () => {
-				for (const fc of msg.toolCall.functionCalls) {
-					let response: Record<string, unknown>;
-					try {
-						const handler = tool_handlers[fc.name];
-						if (!handler) throw new Error(`Unknown tool: ${fc.name}`);
-						const result = await handler(this, fc.args ?? {});
-						response = { result };
-					} catch (e) {
-						response = { error: e instanceof Error ? e.message : String(e) };
-					}
-					this.send_gemini_tool_response({
-						functionResponses: [{ id: fc.id, name: fc.name, response }]
-					});
-					if (fc.name === 'end_chat') {
-						this.cleanup();
+	phonic_live_handle(msg: any) {
+		switch (msg.type) {
+			case 'ready_to_start_conversation':
+			case 'conversation_created':
+				if (msg.conversation_id) this.log('conversation ' + msg.conversation_id);
+				break;
+			case 'input_text':
+				if (this.suppress_input_text) {
+					const expected = this.suppress_input_text;
+					const text = String(msg.text ?? '').trim();
+					if (text && expected.startsWith(text)) {
+						this.suppress_input_text = expected.slice(text.length).trimStart() || null;
 						break;
 					}
+					this.suppress_input_text = null;
 				}
+				this.output_turn_active = false;
+				this.append_user_text(msg.text);
+				break;
+			case 'user_started_speaking':
+				this.user_turn_index = null;
+				break;
+			case 'interrupted_response':
+				this.interrupt_audio();
+				this.output_turn_active = false;
+				break;
+			case 'assistant_started_speaking':
+				this.output_turn_active = false;
+				this.user_turn_index = null;
 				this.stop_thinking_sound();
-			})();
-		}
-		if (msg.serverContent?.modelTurn?.parts) {
-			this.stop_thinking_sound();
-			let audio_count = 0;
-			for (const part of msg.serverContent.modelTurn.parts) {
-				if (part.inlineData?.mimeType?.startsWith('audio/')) {
-					audio_count++;
-					if (this.audio_muted || this.quiet_mode) continue;
+				break;
+			case 'assistant_finished_speaking':
+				this.output_turn_active = false;
+				if (this.pending_quiet) {
+					this.pending_quiet = false;
+					this.quiet_mode = true;
+					this.apply_speaker_gain();
+					this.send_phonic({
+						type: 'add_system_message',
+						system_message:
+							'quiet mode on: say nothing out loud and send no chat text until resume_talking is called.'
+					});
+				}
+				break;
+			case 'audio_chunk':
+				this.stop_thinking_sound();
+				this.play_audio_chunk(msg.audio);
+				if (msg.text && !this.quiet_mode) this.append_assistant_text(msg.text);
+				break;
+			case 'tool_call': {
+				this.user_turn_index = null;
+				this.tool_call_pending = true;
+				if (msg.tool_name !== 'stay_quiet') {
+					this.interrupt_audio();
+					this.start_thinking_sound();
+				}
+				(async () => {
+					let output: Record<string, unknown>;
 					try {
-						const binary = atob(part.inlineData.data);
-						const bytes = new Uint8Array(binary.length);
-						for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-						const pcm16 = new Int16Array(bytes.buffer);
-						const float32 = new Float32Array(pcm16.length);
-						for (let i = 0; i < pcm16.length; i++) float32[i] = pcm16[i] / 32768;
-						if (!this.gemini_live_audio_ctx) return;
-						const buffer = this.gemini_live_audio_ctx.createBuffer(1, float32.length, 24000);
-						buffer.getChannelData(0).set(float32);
-						this.gemini_live_audio_queue = [...this.gemini_live_audio_queue, buffer];
-						this.play_next_audio();
+						const handler = tool_handlers[msg.tool_name];
+						if (!handler) throw new Error(`Unknown tool: ${msg.tool_name}`);
+						const result = await handler(this, msg.parameters ?? {});
+						output = { result };
 					} catch (e) {
-						console.log('[voice] audio decode error:', e);
+						output = { error: e instanceof Error ? e.message : String(e) };
 					}
-				}
+					this.send_phonic_tool_response({
+						type: 'tool_call_output',
+						tool_call_id: msg.tool_call_id,
+						output
+					});
+					if (msg.tool_name === 'end_chat') this.cleanup();
+					this.stop_thinking_sound();
+				})();
+				break;
 			}
-			if (audio_count === 0)
-				console.log(
-					'[voice] modelTurn with no audio parts — parts:',
-					msg.serverContent.modelTurn.parts?.map((p: any) => Object.keys(p))
-				);
-		}
-		if (msg.serverContent?.interrupted) {
-			this.interrupt_audio();
-		}
-		if (msg.serverContent?.inputTranscription?.text) {
-			const text = msg.serverContent.inputTranscription.text;
-			this.output_turn_active = false;
-			this.chat_messages = [...this.chat_messages, { role: 'user', content: text }];
-		}
-		if (msg.serverContent?.outputTranscription?.text) {
-			if (this.quiet_mode) return;
-			const text = msg.serverContent.outputTranscription.text;
-			if (!this.output_turn_active) {
-				this.output_turn_active = true;
-				this.chat_messages = [...this.chat_messages, { role: 'assistant', content: text }];
-			} else {
-				const last = this.chat_messages[this.chat_messages.length - 1];
-				const updated = [...this.chat_messages];
-				updated[updated.length - 1] = { ...last, content: last.content + text };
-				this.chat_messages = updated;
-			}
-		}
-		if (msg.serverContent?.turnComplete) {
-			if (this.pending_quiet) {
-				this.pending_quiet = false;
-				this.quiet_mode = true;
-				this.apply_speaker_gain();
-				if (this.gemini_live_can_send()) {
-					try {
-						this.gemini_live_session.sendRealtimeInput({ text: 'quiet mode on' });
-					} catch {}
-				}
-			}
-			this.output_turn_active = false;
+			case 'tool_call_interrupted':
+				this.log('tool call interrupted: ' + msg.tool_name);
+				break;
+			case 'assistant_chose_not_to_respond':
+				this.output_turn_active = false;
+				break;
+			case 'assistant_ended_conversation':
+				this.cleanup();
+				break;
+			case 'warning':
+				this.log('phonic warning: ' + JSON.stringify(msg.warning));
+				break;
+			case 'error':
+				this.log('phonic error: ' + JSON.stringify(msg.error));
+				this.add_toast(msg.error?.message || 'voice error', 'e');
+				break;
 		}
 	}
 
-	play_next_audio() {
-		if (
-			!this.gemini_live_audio_ctx ||
-			!this.gemini_live_audio_gain ||
-			this.gemini_live_audio_playing ||
-			this.gemini_live_audio_queue.length === 0
-		)
+	append_user_text(text: string) {
+		if (!text) return;
+		const idx = this.user_turn_index;
+		if (idx === null || idx >= this.chat_messages.length || this.chat_messages[idx].role !== 'user') {
+			this.chat_messages = [...this.chat_messages, { role: 'user', content: text }];
+			this.user_turn_index = this.chat_messages.length - 1;
 			return;
-		this.gemini_live_audio_playing = true;
-		const buffer = this.gemini_live_audio_queue[0];
-		this.gemini_live_audio_queue = this.gemini_live_audio_queue.slice(1);
-		const source = this.gemini_live_audio_ctx.createBufferSource();
-		source.buffer = buffer;
-		source.connect(this.gemini_live_audio_gain);
-		source.onended = () => {
-			if (this.gemini_live_current_source !== source) return;
-			this.gemini_live_current_source = null;
-			this.gemini_live_audio_playing = false;
-			this.play_next_audio();
-		};
-		this.gemini_live_current_source = source;
-		source.start();
+		}
+		const prev = this.chat_messages[idx].content;
+		const sep = !prev || /^[.,!?;:'’)\]]/.test(text) ? '' : ' ';
+		const updated = [...this.chat_messages];
+		updated[idx] = { ...updated[idx], content: prev + sep + text };
+		this.chat_messages = updated;
+	}
+
+	append_assistant_text(text: string) {
+		if (!this.output_turn_active) {
+			this.output_turn_active = true;
+			this.chat_messages = [...this.chat_messages, { role: 'assistant', content: text }];
+			return;
+		}
+		const last = this.chat_messages[this.chat_messages.length - 1];
+		if (!last || last.role !== 'assistant') {
+			this.chat_messages = [...this.chat_messages, { role: 'assistant', content: text }];
+			return;
+		}
+		const updated = [...this.chat_messages];
+		updated[updated.length - 1] = { ...last, content: last.content + text };
+		this.chat_messages = updated;
+	}
+
+	play_audio_chunk(audio: string) {
+		if (this.audio_muted || this.quiet_mode) return;
+		try {
+			const binary = atob(audio);
+			const bytes = new Uint8Array(binary.length);
+			for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+			const pcm16 = new Int16Array(bytes.buffer);
+			const float32 = new Float32Array(pcm16.length);
+			for (let i = 0; i < pcm16.length; i++) float32[i] = pcm16[i] / 32768;
+			if (!this.phonic_live_audio_ctx || !this.phonic_live_audio_gain) return;
+			const buffer = this.phonic_live_audio_ctx.createBuffer(1, float32.length, 24000);
+			buffer.getChannelData(0).set(float32);
+			const source = this.phonic_live_audio_ctx.createBufferSource();
+			source.buffer = buffer;
+			source.connect(this.phonic_live_audio_gain);
+			const now = this.phonic_live_audio_ctx.currentTime;
+			if (!this.phonic_live_next_play_time || this.phonic_live_next_play_time < now) {
+				this.phonic_live_next_play_time = now + 0.12;
+			}
+			source.start(this.phonic_live_next_play_time);
+			this.phonic_live_next_play_time += buffer.duration;
+			this.phonic_live_audio_sources.push(source);
+			source.onended = () => {
+				this.phonic_live_audio_sources = this.phonic_live_audio_sources.filter((s) => s !== source);
+				if (this.phonic_live_audio_sources.length === 0) this.phonic_live_next_play_time = 0;
+			};
+		} catch (e) {
+			this.log('audio decode error: ' + String(e));
+		}
 	}
 
 	interrupt_audio() {
 		this.stop_thinking_sound();
-		const ctx = this.gemini_live_audio_ctx;
-		const gain = this.gemini_live_audio_gain;
+		const ctx = this.phonic_live_audio_ctx;
+		const gain = this.phonic_live_audio_gain;
 		if (ctx && gain) {
 			gain.gain.cancelScheduledValues(ctx.currentTime);
 			gain.gain.setValueAtTime(gain.gain.value, ctx.currentTime);
 			gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.15);
 		}
-		this.gemini_live_audio_playing = false;
-		this.gemini_live_audio_queue = [];
-		this.gemini_live_current_source?.stop();
-		this.gemini_live_current_source = null;
+		this.phonic_live_audio_sources.forEach((s) => {
+			try {
+				s.stop();
+			} catch {}
+		});
+		this.phonic_live_audio_sources = [];
+		this.phonic_live_next_play_time = 0;
 		setTimeout(() => {
 			this.apply_speaker_gain();
 		}, 200);
@@ -1418,7 +1444,7 @@ export class VoiceState {
 		if (!text.trim() && this.pending_images.length === 0) return;
 		const t = text.trim();
 		const send_text = this.quiet_mode ? `quiet mode on. ${t}` : t;
-		const live = this.live_wanted || this.recording || this.gemini_live_can_send();
+		const live = this.live_wanted || this.recording || this.phonic_live_can_send();
 		const imgs = live ? this.pending_images : [];
 		if (!live && this.pending_images.length) {
 			this.add_toast('images send when voice is on', 'e');
@@ -1433,22 +1459,11 @@ export class VoiceState {
 			{ role: 'user', content: t || '(image)', images: imgs.length ? imgs : undefined }
 		];
 		if (live) {
-			if (!this.gemini_live_can_send()) return;
+			if (!this.phonic_live_can_send()) return;
+			if (imgs.length) this.add_toast('images are not supported with voice', 'e');
 			try {
-				const parts: Record<string, unknown>[] = [];
-				for (const img of imgs) {
-					const mime = img.split(';')[0].split(':')[1];
-					const data = img.split(',')[1];
-					parts.push({ media: { data, mimeType: mime } });
-				}
-				if (t)
-					parts.push({
-						text: hidden_prefix ? `${hidden_prefix}\n\nUser: ${send_text}` : send_text
-					});
-				for (const p of parts) {
-					if (!this.gemini_live_can_send()) break;
-					this.gemini_live_session.sendRealtimeInput(p);
-				}
+				const message = hidden_prefix ? `${hidden_prefix}\n\nUser: ${send_text}` : send_text;
+				if (t) this.send_generate_reply(message);
 			} catch {}
 			return;
 		}

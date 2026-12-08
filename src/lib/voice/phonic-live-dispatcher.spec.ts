@@ -1,9 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { get_tool_declarations, tool_handlers } from './gemini-live-dispatcher';
+import { get_tool_declarations, tool_handlers } from './phonic-live-dispatcher';
 import type { VoiceState } from './voice-state.svelte';
 
 function declared_names(): string[] {
-	return get_tool_declarations()[0].functionDeclarations.map((d) => d.name);
+	return get_tool_declarations().map((d) => d.name);
 }
 
 describe('tool declarations vs. handlers', () => {
@@ -29,7 +29,7 @@ describe('tool declarations vs. handlers', () => {
 		// edit_note requires oldString/newString at the schema level even though the
 		// handler defaults them — this just documents that the schema's `required` list
 		// is non-empty for every tool that takes at least one parameter with no sensible default.
-		const decls = get_tool_declarations()[0].functionDeclarations;
+		const decls = get_tool_declarations();
 		const write_note = decls.find((d) => d.name === 'write_note')!;
 		expect(write_note.parameters.required).toContain('content');
 		const insert_note = decls.find((d) => d.name === 'insert_note')!;
@@ -42,7 +42,7 @@ describe('tool declarations vs. handlers', () => {
 function fake_state(overrides: Record<string, ReturnType<typeof vi.fn>> = {}) {
 	return {
 		tool_exa_search: vi.fn().mockResolvedValue('exa-result'),
-		tool_web_fetch: vi.fn().mockResolvedValue('fetch-result'),
+		tool_fetch_page: vi.fn().mockResolvedValue('fetch-result'),
 		read_note: vi.fn().mockReturnValue('read-result'),
 		edit_note: vi.fn().mockReturnValue('edit-result'),
 		write_note: vi.fn().mockReturnValue('write-result'),
@@ -65,16 +65,16 @@ describe('tool_handlers argument forwarding', () => {
 		expect(state.tool_exa_search).toHaveBeenCalledWith('weather', 'instant');
 	});
 
-	it('web_fetch defaults offset to 1 and limit to 2000', () => {
+	it('fetch_page defaults offset to 1 and limit to 2000', () => {
 		const state = fake_state();
-		tool_handlers.web_fetch(state, { url: 'https://example.com' });
-		expect(state.tool_web_fetch).toHaveBeenCalledWith('https://example.com', 1, 2000);
+		tool_handlers.fetch_page(state, { url: 'https://example.com' });
+		expect(state.tool_fetch_page).toHaveBeenCalledWith('https://example.com', 1, 2000);
 	});
 
-	it('web_fetch forwards explicit offset/limit', () => {
+	it('fetch_page forwards explicit offset/limit', () => {
 		const state = fake_state();
-		tool_handlers.web_fetch(state, { url: 'https://example.com', offset: 50, limit: 10 });
-		expect(state.tool_web_fetch).toHaveBeenCalledWith('https://example.com', 50, 10);
+		tool_handlers.fetch_page(state, { url: 'https://example.com', offset: 50, limit: 10 });
+		expect(state.tool_fetch_page).toHaveBeenCalledWith('https://example.com', 50, 10);
 	});
 
 	it('read_note defaults note_id to undefined, offset to 1, limit to 2000', () => {

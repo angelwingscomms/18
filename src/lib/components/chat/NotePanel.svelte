@@ -5,6 +5,7 @@
 	import XIcon from '$lib/components/icons/x-icon.svelte';
 	import PlusIcon from '$lib/components/icons/plus-icon.svelte';
 	import MicIcon from '$lib/components/icons/mic-icon.svelte';
+	import { ACCEPTED_FILE_TYPES, convert_file_to_note } from '$lib/notes/convert_file';
 
 	const v = get_voice_state();
 
@@ -13,6 +14,58 @@
 	let rename_val = $state('');
 	let rename_input = $state<HTMLInputElement | null>(null);
 	let show_files = $state(false);
+	let file_input = $state<HTMLInputElement | null>(null);
+	let uploading = $state(false);
+	let upload_error = $state('');
+	let drag_depth = $state(0);
+
+	async function handle_files(file_list: FileList | File[] | null | undefined) {
+		if (!file_list || file_list.length === 0) return;
+		const files = Array.from(file_list);
+		uploading = true;
+		upload_error = '';
+		const errors: string[] = [];
+		try {
+			for (const file of files) {
+				try {
+					const { title, content } = await convert_file_to_note(file);
+					v.add_note(title, content);
+				} catch (err) {
+					errors.push(err instanceof Error ? err.message : `Failed to convert "${file.name}".`);
+				}
+			}
+			if (errors.length > 0) {
+				upload_error = errors.join(' ');
+			}
+		} finally {
+			uploading = false;
+			if (file_input) file_input.value = '';
+		}
+	}
+
+	function on_drag_enter(e: DragEvent) {
+		if (!e.dataTransfer?.types.includes('Files')) return;
+		e.preventDefault();
+		drag_depth += 1;
+	}
+
+	function on_drag_over(e: DragEvent) {
+		if (!e.dataTransfer?.types.includes('Files')) return;
+		e.preventDefault();
+		if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+	}
+
+	function on_drag_leave(e: DragEvent) {
+		if (!e.dataTransfer?.types.includes('Files')) return;
+		e.preventDefault();
+		drag_depth = Math.max(0, drag_depth - 1);
+	}
+
+	function on_drop(e: DragEvent) {
+		e.preventDefault();
+		drag_depth = 0;
+		void handle_files(e.dataTransfer?.files);
+	}
 
 	function start_rename(note_id: string) {
 		const n = v.notes[note_id];
@@ -92,7 +145,23 @@
 	});
 </script>
 
-<div class="note-panel">
+<div
+	class="note-panel {drag_depth > 0 ? 'drag-over' : ''}"
+	role="region"
+	aria-label="Notes"
+	ondragenter={on_drag_enter}
+	ondragover={on_drag_over}
+	ondragleave={on_drag_leave}
+	ondrop={on_drop}
+>
+	<input
+		bind:this={file_input}
+		class="sr-file-input"
+		type="file"
+		multiple
+		accept={ACCEPTED_FILE_TYPES}
+		onchange={(e) => void handle_files(e.currentTarget.files)}
+	/>
 	<div class="note-header">
 		<div class="note-tabs">
 			<div class="note-toggle-row">
@@ -115,10 +184,47 @@
 					<span class="note-label">{v.note_dictating ? 'Stop' : 'Dictate'}</span>
 				</button>
 
+				<button
+					class="upload-btn"
+					onclick={() => file_input?.click()}
+					disabled={uploading}
+					title="Upload files to convert into notes"
+				>
+					<svg
+						width="13"
+						height="13"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+						aria-hidden="true"
+					>
+						<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+						<polyline points="17 8 12 3 7 8" />
+						<line x1="12" y1="3" x2="12" y2="15" />
+					</svg>
+					<span class="note-label">{uploading ? 'Converting...' : 'Upload'}</span>
+				</button>
+
 				<button class="tab-add" onclick={add} title="Add note">
 					<PlusIcon size={12} color="#888" />
 				</button>
 			</div>
+			{#if upload_error}
+				<div class="upload-error" role="alert">
+					<span>{upload_error}</span>
+					<button
+						class="upload-error-close"
+						onclick={() => (upload_error = '')}
+						title="Dismiss error"
+						aria-label="Dismiss error"
+					>
+						<XIcon size={10} color="#f87171" />
+					</button>
+				</div>
+			{/if}
 			<div class="tabs-scroll">
 					{#each v.open_note_ids as id (id)}
 						{#if v.notes[id]}
@@ -251,6 +357,64 @@
 		border-radius: 12px;
 		background: rgba(255, 255, 255, 0.02);
 		overflow: hidden;
+		transition: border-color 0.15s, background 0.15s;
+	}
+
+	.note-panel.drag-over {
+		border-color: rgba(74, 158, 255, 0.5);
+		background: rgba(74, 158, 255, 0.05);
+	}
+
+	.sr-file-input {
+		display: none;
+	}
+
+	.upload-btn {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		background: none;
+		border: 1px solid rgba(255, 255, 255, 0.06);
+		border-radius: 8px;
+		color: #888;
+		cursor: pointer;
+		padding: 0.25rem 0.5rem;
+		font-size: 0.8125rem;
+		width: fit-content;
+		transition: all 0.15s;
+	}
+
+	.upload-btn:hover:not(:disabled) {
+		color: #ccc;
+		border-color: rgba(255, 255, 255, 0.1);
+	}
+
+	.upload-btn:disabled {
+		opacity: 0.6;
+		cursor: wait;
+	}
+
+	.upload-error {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.35rem 0.5rem;
+		border-radius: 8px;
+		background: rgba(248, 113, 113, 0.1);
+		border: 1px solid rgba(248, 113, 113, 0.25);
+		color: #fca5a5;
+		font-size: 0.75rem;
+		line-height: 1.35;
+	}
+
+	.upload-error-close {
+		background: none;
+		border: none;
+		cursor: pointer;
+		padding: 2px;
+		display: flex;
+		flex-shrink: 0;
 	}
 
 	.note-header {

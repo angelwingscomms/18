@@ -69,7 +69,7 @@ export function get_tool_declarations() {
 		{
 			name: 'edit_note',
 			description:
-				'Edit a note by replacing exact text. If note_id is omitted, edits the active note. Use empty oldString to append. Errors (no match / multiple matches) return the current note content so you can retry immediately.',
+				'Safely edit a note. Supports non-destructive modes: "append" (add to end), "prepend" (add to start), "patch" (exact find/replace, or insert after/before an anchor), and "replace" (guarded: requires force=true or overwrite=true if the note already has content). If note_id is omitted, edits the active note. Errors return the current note content so you can retry immediately.',
 			parameters: {
 				type: 'object',
 				properties: {
@@ -77,26 +77,63 @@ export function get_tool_declarations() {
 						type: 'string',
 						description: 'The note handle to edit, e.g. "n1" (omit for active note)'
 					},
+					mode: {
+						type: 'string',
+						enum: ['append', 'prepend', 'patch', 'replace'],
+						description:
+							'Edit mode: "append", "prepend", "patch" (find/replace or after/before insert), or "replace" (requires force=true if non-empty).'
+					},
 					oldString: {
 						type: 'string',
 						description: 'The exact text in the note to replace (empty = append newString)'
 					},
 					newString: {
 						type: 'string',
-						description: 'The text to replace it with'
+						description: 'The replacement or inserted text'
+					},
+					find: {
+						type: 'string',
+						description: 'Exact text to find in patch mode'
+					},
+					replace: {
+						type: 'string',
+						description: 'Replacement text for find in patch mode'
+					},
+					after: {
+						type: 'string',
+						description: 'Unique anchor text to insert immediately after in patch mode'
+					},
+					before: {
+						type: 'string',
+						description: 'Unique anchor text to insert immediately before in patch mode'
+					},
+					insert: {
+						type: 'string',
+						description: 'Text to insert for after/before patch mode'
+					},
+					text: {
+						type: 'string',
+						description: 'Text for append, prepend, or replace mode'
 					},
 					replaceAll: {
 						type: 'boolean',
 						description: 'Replace all occurrences instead of just the first (default false)'
+					},
+					force: {
+						type: 'boolean',
+						description: 'Confirm overwriting a non-empty note in replace mode'
+					},
+					overwrite: {
+						type: 'boolean',
+						description: 'Alias for force when confirming a full note replace'
 					}
-				},
-				required: ['oldString', 'newString']
+				}
 			}
 		},
 		{
 			name: 'write_note',
 			description:
-				"Replace a note's entire content. Prefer this over edit_note when rewriting or restructuring most of a note, instead of chaining several fragile edit_note calls.",
+				"Replace a note's entire content. Guarded: if the note already has content, you must pass force=true (or overwrite=true) to confirm overwriting, or use edit_note with append/prepend/patch instead.",
 			parameters: {
 				type: 'object',
 				properties: {
@@ -107,6 +144,14 @@ export function get_tool_declarations() {
 					content: {
 						type: 'string',
 						description: 'The full new content of the note'
+					},
+					force: {
+						type: 'boolean',
+						description: 'Set to true to confirm overwriting a non-empty note'
+					},
+					overwrite: {
+						type: 'boolean',
+						description: 'Alias for force when confirming overwriting a non-empty note'
 					}
 				},
 				required: ['content']
@@ -232,6 +277,20 @@ export function get_tool_declarations() {
 	];
 }
 
+export const MAX_TOOL_OUTPUT_CHARS = 14000;
+
+export function cap_tool_output(
+	result: string,
+	maxChars = MAX_TOOL_OUTPUT_CHARS
+): { result: string; truncated?: boolean; total_length?: number } {
+	if (result.length <= maxChars) return { result };
+	return {
+		result: result.slice(0, maxChars),
+		truncated: true,
+		total_length: result.length
+	};
+}
+
 export function get_phonic_tools() {
 	return get_tool_declarations().map((d) => ({
 		type: 'custom_websocket' as const,
@@ -245,6 +304,7 @@ export function get_phonic_tools() {
 			}
 		},
 		execution_mode: 'sync' as const,
+		require_speech_before_tool_call: false,
 		tool_call_output_timeout_ms: 60000
 	}));
 }
@@ -259,14 +319,37 @@ export const tool_handlers: Record<string, ToolHandler> = {
 	fetch_page: (state, args) =>
 		state.tool_fetch_page(args.url, args.offset ?? 1, args.limit ?? 2000),
 	read_note: (state, args) => state.read_note(args.note_id, args.offset ?? 1, args.limit ?? 2000),
-	edit_note: (state, args) =>
-		state.edit_note(
+	edit_note: (state, args) => {
+		const has_structured =
+			args.mode !== undefined ||
+			args.find !== undefined ||
+			args.replace !== undefined ||
+			args.after !== undefined ||
+			args.before !== undefined ||
+			args.insert !== undefined ||
+			args.text !== undefined ||
+			args.force !== undefined ||
+			args.overwrite !== undefined;
+		if (has_structured) {
+			return state.edit_note(
+				args.oldString ?? '',
+				args.newString ?? '',
+				args.replaceAll ?? false,
+				args.note_id,
+				args
+			);
+		}
+		return state.edit_note(
 			args.oldString ?? '',
 			args.newString ?? '',
 			args.replaceAll ?? false,
 			args.note_id
-		),
-	write_note: (state, args) => state.write_note(args.content ?? '', args.note_id),
+		);
+	},
+	write_note: (state, args) =>
+		args.force || args.overwrite
+			? state.write_note(args.content ?? '', args.note_id, true)
+			: state.write_note(args.content ?? '', args.note_id),
 	insert_note: (state, args) => state.insert_note(args.line ?? 0, args.text ?? '', args.note_id),
 	search_notes: (state, args) => state.tool_search_notes(args.query),
 	clear_chat: (state) => state.tool_clear_chat(),

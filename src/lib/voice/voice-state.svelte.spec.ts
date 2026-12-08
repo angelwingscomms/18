@@ -132,12 +132,31 @@ describe('VoiceState note CRUD', () => {
 		expect(msg).toContain('Found multiple matches');
 	});
 
-	it('write_note fully replaces the content', () => {
+	it('write_note refuses to overwrite a non-empty note without force and replaces with force=true', () => {
 		const v = make();
 		v.write_note('old content');
-		const msg = v.write_note('brand new content\nwith two lines');
+		const blocked = v.write_note('brand new content\nwith two lines');
+		expect(blocked).toContain('Error: Note already has content');
+		expect(v.active_note!.b).toBe('old content');
+		const msg = v.write_note('brand new content\nwith two lines', undefined, true);
 		expect(v.active_note!.b).toBe('brand new content\nwith two lines');
 		expect(msg).toContain('2 lines');
+	});
+
+	it('edit_note supports append, prepend, patch, and guarded replace modes', () => {
+		const v = make();
+		v.write_note('middle');
+		v.edit_note('', '', false, undefined, { mode: 'prepend', text: 'first' });
+		expect(v.active_note!.b).toBe('first\nmiddle');
+		v.edit_note('', '', false, undefined, { mode: 'append', text: 'last' });
+		expect(v.active_note!.b).toBe('first\nmiddle\nlast');
+		v.edit_note('', '', false, undefined, { mode: 'patch', after: 'middle', insert: '\nextra' });
+		expect(v.active_note!.b).toBe('first\nmiddle\nextra\nlast');
+		const blocked = v.edit_note('', '', false, undefined, { mode: 'replace', text: 'wiped' });
+		expect(blocked).toContain('Error: Note already has content');
+		expect(v.active_note!.b).toBe('first\nmiddle\nextra\nlast');
+		v.edit_note('', '', false, undefined, { mode: 'replace', text: 'wiped', force: true });
+		expect(v.active_note!.b).toBe('wiped');
 	});
 
 	it('insert_note at line 0 inserts before everything', () => {

@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
-import { get_tool_declarations, tool_handlers } from './phonic-live-dispatcher';
+import {
+	cap_tool_output,
+	get_phonic_tools,
+	get_tool_declarations,
+	MAX_TOOL_OUTPUT_CHARS,
+	tool_handlers
+} from './phonic-live-dispatcher';
 import type { VoiceState } from './voice-state.svelte';
 
 function declared_names(): string[] {
@@ -151,5 +157,37 @@ describe('tool_handlers argument forwarding', () => {
 		expect(state.stay_quiet).toHaveBeenCalledWith();
 		expect(state.resume_talking).toHaveBeenCalledWith();
 		expect(state.tool_end_chat).toHaveBeenCalledWith();
+	});
+
+	it('write_note forwards force=true when force or overwrite is set', () => {
+		const state = fake_state();
+		tool_handlers.write_note(state, { content: 'new', note_id: 'n1', force: true });
+		expect(state.write_note).toHaveBeenCalledWith('new', 'n1', true);
+		tool_handlers.write_note(state, { content: 'new2', note_id: 'n1', overwrite: true });
+		expect(state.write_note).toHaveBeenCalledWith('new2', 'n1', true);
+	});
+});
+
+describe('Phonic 1.1 tool schema and output cap', () => {
+	it('configures every custom_websocket tool with strict, additionalProperties: false, and require_speech_before_tool_call: false', () => {
+		const tools = get_phonic_tools();
+		expect(tools.length).toBeGreaterThan(0);
+		for (const t of tools) {
+			expect(t.type).toBe('custom_websocket');
+			expect(t.require_speech_before_tool_call).toBe(false);
+			expect(t.tool_schema.function.strict).toBe(true);
+			expect(t.tool_schema.function.parameters.additionalProperties).toBe(false);
+		}
+	});
+
+	it('caps tool output at 14,000 chars and flags truncated + total_length when sliced', () => {
+		const small = cap_tool_output('hello');
+		expect(small).toEqual({ result: 'hello' });
+
+		const huge = 'x'.repeat(MAX_TOOL_OUTPUT_CHARS + 500);
+		const capped = cap_tool_output(huge);
+		expect(capped.result.length).toBe(MAX_TOOL_OUTPUT_CHARS);
+		expect(capped.truncated).toBe(true);
+		expect(capped.total_length).toBe(MAX_TOOL_OUTPUT_CHARS + 500);
 	});
 });

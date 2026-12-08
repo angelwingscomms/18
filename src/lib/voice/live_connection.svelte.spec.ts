@@ -138,7 +138,10 @@ describe('voice connection lifecycle', () => {
 		s.message({ type: 'conversation_created', conversation_id: 'conv_test' });
 		await attempt;
 		expect(v.recording).toBe(true);
-		expect(s.last()).toMatchObject({ type: 'config', welcome_message: 'Hello' });
+		const sent = s.sent.map((m) => JSON.parse(m));
+		expect(sent[0]).toMatchObject({ type: 'config', welcome_message: 'Hello' });
+		expect(sent[1]).toMatchObject({ type: 'add_system_message' });
+		expect(sent[1].system_message).toContain('[STATE]');
 	});
 
 	it('stops authentication rejection immediately and closes the socket', async () => {
@@ -300,5 +303,79 @@ describe('voice connection lifecycle', () => {
 		expect(v.live_wanted).toBe(false);
 		expect(v.phonic_live_mic_stream).toBeNull();
 		expect(v.toasts.filter((t) => t.t === 'e')).toHaveLength(1);
+	});
+
+	it('keeps config.system_prompt static with no volatile note state and sends initial state via add_system_message', async () => {
+		const v = make();
+		v.add_note('SecretGroceryList', 'avocados and oat milk');
+		const attempt = v.connectLive();
+		await started();
+		const s = setup();
+		await attempt;
+		const sent = s.sent.map((m) => JSON.parse(m));
+		const cfg = sent.find((m) => m.type === 'config');
+		expect(cfg.system_prompt).not.toContain('SecretGroceryList');
+		expect(cfg.system_prompt).not.toContain('avocados and oat milk');
+		expect(cfg.system_prompt).not.toContain('[NOTES]');
+		const stateMsg = sent.find((m) => m.type === 'add_system_message');
+		expect(stateMsg).toBeDefined();
+		expect(stateMsg.system_message).toContain('SecretGroceryList');
+		expect(sent.some((m) => m.type === 'generate_reply' || 'user_message' in m)).toBe(false);
+	});
+
+	it('pushes debounced, deduplicated add_system_message on mid-call note changes and cleans up on disconnect', async () => {
+		vi.useFakeTimers();
+		const v = make();
+		const attempt = v.connectLive();
+		await started();
+		const s = setup();
+		await attempt;
+		s.sent = [];
+
+		// Rapid burst of edits should coalesce into a single debounced add_system_message
+		v.add_note('MidCallNote', 'line 1');
+		v.rename_note('MidCallRenamed');
+		await vi.advanceTimersByTimeAsync(250);
+		expect(s.sent).toHaveLength(0);
+		await vi.advanceTimersByTimeAsync(300);
+		const updates = s.sent.map((m) => JSON.parse(m)).filter((m) => m.type === 'add_system_message');
+		expect(updates).toHaveLength(1);
+		expect(updates[0].system_message).toContain('MidCallRenamed');
+
+		// No-op re-trigger is deduplicated
+		v.schedule_state_snapshot();
+		await vi.advanceTimersByTimeAsync(600);
+		expect(s.sent).toHaveLength(1);
+
+		// Pending timer is cleaned up on disconnect
+		v.add_note('AfterDisconnect', 'body');
+		v.cleanup();
+		await vi.advanceTimersByTimeAsync(600);
+		expect(s.sent).toHaveLength(1);
+	});
+
+	it('caps tool_call_output at 14,000 chars with truncated and total_length metadata', async () => {
+		const v = make();
+		const big = 'A'.repeat(16500);
+		v.write_note(big, undefined, true);
+		const attempt = v.connectLive();
+		await started();
+		const s = setup();
+		await attempt;
+		s.sent = [];
+
+		s.message({
+			type: 'tool_call',
+			tool_call_id: 'tc_big',
+			tool_name: 'read_note',
+			parameters: {}
+		});
+		await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+		const out = JSON.parse(s.sent[0]);
+		expect(out.type).toBe('tool_call_output');
+		expect(out.tool_call_id).toBe('tc_big');
+		expect(out.output.result.length).toBeLessThanOrEqual(14000);
+		expect(out.output.truncated).toBe(true);
+		expect(out.output.total_length).toBeGreaterThan(16500);
 	});
 });

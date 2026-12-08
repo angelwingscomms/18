@@ -1,9 +1,9 @@
 import { browser } from '$app/environment';
 import { getContext, setContext, untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
-import { get_phonic_tools, tool_handlers } from './phonic-live-dispatcher';
+import { cap_tool_output, get_phonic_tools, tool_handlers } from './phonic-live-dispatcher';
 import type { Chat, ChatMsg, Note } from './types';
-import { apply_edit } from './note_edit';
+import { apply_edit, apply_note_edit, type NoteEditOptions } from './note_edit';
 import { reconcile_note, reconcile_tombstone } from './note_sync';
 import { play } from 'cuelume';
 import { model_options, voice_options } from './types';
@@ -67,7 +67,7 @@ You also have a tool called fetch_page that fetches and reads the content of a s
 
 You also have a tool called clear_chat that clears all chat messages. Before calling clear_chat, you must ask the user for confirmation. Only proceed if the user explicitly confirms.
 
-You have note tools for working with the user's notes. Notes are identified by short handles like "n1", "n2" — never invent or guess a handle, use exactly what manage_notes(list), read_note, search_notes, or the [NOTES] block below gives you. Tools: read_note, edit_note (surgical exact-text replace — if it errors, the current content is included so you can retry immediately), write_note (replace a note's entire content — prefer this over chaining several edit_note calls when rewriting or restructuring most of a note), insert_note (insert text after a given line number without needing to match existing text), search_notes (semantic search across all the user's notes, for when they describe a note by topic instead of by name), and manage_notes for everything else — list all notes, create one, delete one, rename one, or focus one as the active note — by passing an action of "list"/"create"/"delete"/"rename"/"focus". The current notes and the active note's content are included below in a [NOTES] block, kept fresh at the start of each connection — trust it instead of calling read_note first, unless the user tells you a note changed or you see a "[notes] ... was just edited by the user" message, in which case re-read that note before editing it. Always refer to a note by its title when talking to the user, never by its handle or id.
+You have note tools for working with the user's notes. Notes are identified by short handles like "n1", "n2" — never invent or guess a handle, use exactly what manage_notes(list), read_note, search_notes, or the live [STATE] system messages give you. Live note/page state updates arrive as system messages whenever the user switches or modifies notes. Always call read_note to inspect exact live content before editing a note. Tools: read_note, edit_note (supports non-destructive modes "append", "prepend", and "patch" with find/replace or after/before insert, plus guarded "replace" requiring force=true on non-empty notes), write_note (replace a note's entire content — guarded: requires force=true on non-empty notes), insert_note (insert text after a given line number), search_notes (semantic search across all the user's notes), and manage_notes for list/create/delete/rename/focus. Always refer to a note by its title when talking to the user, never by its handle or id.
 
 The user can type messages to you as well as talk. Reply to typed messages normally.
 
@@ -182,6 +182,8 @@ export class VoiceState {
 	open_note_ids = $state<string[]>([]);
 	note_seq = 1;
 	_sync_timers: SvelteMap<string, ReturnType<typeof setTimeout>> = new SvelteMap();
+	_state_push_timer: ReturnType<typeof setTimeout> | null = null;
+	_last_pushed_state_key = '';
 	ai_edit_signal = $state<{ note_id: string; line: number; token: number } | null>(null);
 	_ai_edit_token = 0;
 
@@ -317,6 +319,12 @@ export class VoiceState {
 			if (browser) localStorage.setItem('open_note_ids', this.open_note_ids.join(','));
 		});
 		$effect(() => {
+			const key = this.state_snapshot_key();
+			if (untrack(() => this.phonic_live_can_send())) {
+				untrack(() => this.schedule_state_snapshot(key));
+			}
+		});
+		$effect(() => {
 			if (browser) localStorage.setItem('binaural_volume', String(this.binaural_volume));
 		});
 		$effect(() => {
@@ -389,6 +397,7 @@ export class VoiceState {
 			clearTimeout(this.prompt_reconnect_timer);
 			this.prompt_reconnect_timer = null;
 		}
+		this.clear_state_push_timer();
 
 		this.interrupt_audio();
 		this.drop_audio_graph();
@@ -689,14 +698,7 @@ export class VoiceState {
 					this.handle_disconnect({ message: 'voice connection timed out' });
 				}
 			}, 15000);
-			const msgs = this.chat_messages.filter((m) => m.content);
-			const context_block = msgs.length
-				? `\n\n[CONTEXT]\n${msgs
-						.slice(-20)
-						.map((m) => `${m.role}: ${m.content}`)
-						.join('\n')}\n[/CONTEXT]`
-				: '';
-			const system_prompt = `${this.system_prompt ? `${SYS}\n\n${this.system_prompt}` : SYS}\n\n${this.notes_context_block()}${context_block}`;
+			const system_prompt = this.system_prompt ? `${SYS}\n\n${this.system_prompt}` : SYS;
 			let config_sent = false;
 			const send_config = () => {
 				if (config_sent) return;
@@ -764,6 +766,7 @@ export class VoiceState {
 				this.handle_disconnect();
 				return;
 			}
+			this.push_state_snapshot(true);
 			if ('mediaSession' in navigator) {
 				try {
 					navigator.mediaSession.setActionHandler('play', () => this.toggleMicMute());
@@ -809,6 +812,7 @@ export class VoiceState {
 	handle_disconnect(e?: { code?: number; reason?: string; message?: string }) {
 		this.phonic_live_healthy = false;
 		this.recording = false;
+		this.clear_state_push_timer();
 		if (e?.code === 1008 || e?.code === 1007) {
 			this.add_toast(
 				/auth|credential/i.test(e.reason || '')
@@ -1015,6 +1019,57 @@ export class VoiceState {
 		);
 	}
 
+	clear_state_push_timer() {
+		if (this._state_push_timer) {
+			clearTimeout(this._state_push_timer);
+			this._state_push_timer = null;
+		}
+		this._last_pushed_state_key = '';
+	}
+
+	state_snapshot_key(): string {
+		const notes_key = Object.values(this.notes)
+			.map((n) => `${n.i}:${n.n}:${n.t}:${n.u}:${n.b.length}`)
+			.join('|');
+		return `${this.active_note_id}|${this.open_note_ids.join(',')}|${notes_key}`;
+	}
+
+	state_snapshot(): string {
+		const active = this.active_note;
+		const active_line = active
+			? `Active note: ${active.n} "${active.t}" (${active.b.split('\n').length} lines, ${active.b.length} chars)`
+			: 'Active note: none';
+		const list = Object.values(this.notes)
+			.map(
+				(n) =>
+					`- ${n.n}: "${n.t}" (${n.b.split('\n').length} lines, ${n.b.length} chars)${n.i === this.active_note_id ? ' [active]' : ''}`
+			)
+			.join('\n');
+		return `[STATE]\nView: notes (${this.open_note_ids.length} open)\n${active_line}\nNotes:\n${list}\nUse read_note to inspect exact live content before editing.\n[/STATE]`;
+	}
+
+	push_state_snapshot(force = false): boolean {
+		if (!this.phonic_live_can_send()) return false;
+		const key = this.state_snapshot_key();
+		if (!force && key === this._last_pushed_state_key) return false;
+		const sent = this.send_phonic({
+			type: 'add_system_message',
+			system_message: this.state_snapshot()
+		});
+		if (sent) this._last_pushed_state_key = key;
+		return sent;
+	}
+
+	schedule_state_snapshot(key?: string) {
+		const next_key = key ?? this.state_snapshot_key();
+		if (next_key === this._last_pushed_state_key) return;
+		if (this._state_push_timer) clearTimeout(this._state_push_timer);
+		this._state_push_timer = setTimeout(() => {
+			this._state_push_timer = null;
+			this.push_state_snapshot(false);
+		}, 500);
+	}
+
 	push_staleness_notice(note: Note) {
 		this.send_phonic({
 			type: 'add_system_message',
@@ -1072,10 +1127,18 @@ export class VoiceState {
 		return out;
 	}
 
-	edit_note(oldString: string, newString: string, replaceAll = false, note_id?: string): string {
+	edit_note(
+		oldString: string,
+		newString: string,
+		replaceAll = false,
+		note_id?: string,
+		options?: NoteEditOptions
+	): string {
 		const note = this.note_for_id(note_id);
 		if (!note) return 'Error: Note not found.';
-		const result = apply_edit(note.b, oldString, newString, replaceAll);
+		const result = options
+			? apply_note_edit(note.b, { oldString, newString, replaceAll, ...options })
+			: apply_edit(note.b, oldString, newString, replaceAll);
 		if (!result.ok) {
 			return `Error: ${result.error}\n\n${this.read_note(note.n)}`;
 		}
@@ -1089,9 +1152,12 @@ export class VoiceState {
 		return `${result.message}\n\n${this.read_note(note.n)}`;
 	}
 
-	write_note(content: string, note_id?: string): string {
+	write_note(content: string, note_id?: string, force = false): string {
 		const note = this.note_for_id(note_id);
 		if (!note) return 'Error: Note not found.';
+		if (note.b.trim().length > 0 && !force) {
+			return 'Error: Note already has content. Use edit_note with mode "append", "prepend", or "patch" for non-destructive edits, or pass force: true to confirm overwriting the entire note.';
+		}
 		note.b = content;
 		note.u = Date.now();
 		this.notes = { ...this.notes };
@@ -1324,7 +1390,7 @@ export class VoiceState {
 						const handler = tool_handlers[msg.tool_name];
 						if (!handler) throw new Error(`Unknown tool: ${msg.tool_name}`);
 						const result = await handler(this, msg.parameters ?? {});
-						output = { result };
+						output = cap_tool_output(result);
 					} catch (e) {
 						output = { error: e instanceof Error ? e.message : String(e) };
 					}

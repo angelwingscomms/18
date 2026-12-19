@@ -1,5 +1,6 @@
 {
-	"extends": "./.svelte-kit/tsconfig.json",
+	"extends": "$app/tsconfig",
+	"contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
 	"compilerOptions": {
 		"rewriteRelativeImportExtensions": true,
 		"allowJs": true,
@@ -11,6 +12,12 @@
 		"sourceMap": true,
 		"strict": true,
 		"moduleResolution": "bundler",
-		"types": ["./worker-configuration.d.ts"]
-	}
+		"paths": {
+			"$lib": ["./src/lib"],
+			"$lib/*": ["./src/lib/*"]
+		},
+		"types": ["$app/types", "./worker-configuration.d.ts"]
+	},
+	"include": ["src", "vite.config.ts", "cloudflare.config.ts", "playwright.config.ts", "e2e.config.ts", "eslint.config.js", "prettier.config.js"],
+	"exclude": ["src/service-worker", ".svelte-kit", "node_modules"]
 }
